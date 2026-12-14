@@ -1,0 +1,133 @@
+#!/bin/bash
+# Tintin.app: runs The Adventures of Tintin (Windows, DirectX 9, 32-bit) through Wine Staging 11.23
+# with the Wine fixes in wine-patch/ (Rosetta, Ubisoft Connect's Chromium UI, cursor).
+# Click: start the game through Ubisoft Connect (needed for the Ubisoft account and the DRM).
+# Hold Option while opening: the game's own launcher (settings) instead.
+
+WINE_APP="/Applications/Wine Staging.app"
+export PATH="$WINE_APP/Contents/Resources/wine/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+wine() { "$WINE_APP/Contents/Resources/wine/bin/wine" "$@"; }
+export WINEPREFIX="$HOME/Games/Tintin"
+export WINEDEBUG="${WINEDEBUG:--all}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=;winemenubuilder.exe=d}"
+export WINE_LARGE_ADDRESS_AWARE=1      # 4 GB address space for the 32-bit game
+GAME="$WINEPREFIX/drive_c/Program Files (x86)/Ubisoft/Tintin"
+UPC="$WINEPREFIX/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher"
+USERDIR="$WINEPREFIX/drive_c/users/$USER"
+CONFIG="$USERDIR/Documents/The Adventures of Tintin/Tintin.config"
+LOG="$HOME/Library/Logs/Tintin.log"
+ASPECTFIX="$(cd "$(dirname "$0")/../Resources" && pwd)/aspectfix.exe"   # gamefix/aspectfix.c
+
+fail() {
+  osascript -e "display alert \"Tintin can't start\" message \"$1\" as critical" >/dev/null 2>&1
+  exit 1
+}
+[ -x "$WINE_APP/Contents/Resources/wine/bin/wine" ] || fail "Wine Staging 11.23 is missing. See README.md, steps 1 and 2."
+[ -f "$GAME/TINTIN.exe" ] || fail "Game files are missing in ~/Games/Tintin."
+[ -f "$UPC/UbisoftConnect.exe" ] || fail "Ubisoft Connect is missing in ~/Games/Tintin."
+
+# Wine links the Windows user folders to ~/Documents, ~/Desktop etc. An app opened from the Finder
+# needs macOS permission for those, without it the game can't read its settings ("You must specify a
+# bigfile to load"). Keep them as plain folders inside the prefix (settings and saves included).
+local_user_dirs() {
+  local d
+  for d in Desktop Documents Downloads Music Pictures Videos; do
+    if [ -L "${USERDIR:?}/$d" ]; then
+      rm "${USERDIR:?}/$d" && mkdir "${USERDIR:?}/$d" && touch "${USERDIR:?}/$d/.keep"
+    fi
+  done
+}
+
+option_held() {
+  osascript -l JavaScript -e 'ObjC.import("AppKit"); ($.NSEvent.modifierFlags & $.NSEventModifierFlagOption) ? "1" : "0"' 2>/dev/null | grep -q 1
+}
+
+# Render at the main display's real pixel size (Wine runs in Retina mode), so pixels map 1:1.
+native_resolution() {
+  osascript -l JavaScript -e 'ObjC.import("AppKit"); var s = $.NSScreen.screens.objectAtIndex(0);
+    var k = s.backingScaleFactor; Math.round(s.frame.size.width * k) + " " + Math.round(s.frame.size.height * k)' 2>/dev/null
+}
+set_resolution() {
+  [ -f "$CONFIG" ] || return 0
+  read -r w h < <(native_resolution)
+  [ -n "$w" ] && [ -n "$h" ] || return 0
+  sed -i '' -e "s|<screenwidth>[0-9]*</screenwidth>|<screenwidth>$w</screenwidth>|" \
+            -e "s|<screenheight>[0-9]*</screenheight>|<screenheight>$h</screenheight>|" "$CONFIG"
+}
+
+# Ubisoft Connect settings, CRLF file. No forced offline mode: Ubisoft Connect goes offline by itself
+# when there is no internet, and a forced one is lost anyway when it restarts. The overlay is off: it
+# hooks into the game and runs extra Chromium renderers, which is where Rosetta crashes them.
+SETTINGS="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Ubisoft Game Launcher/settings.yaml"
+set_settings() {
+  [ -f "$SETTINGS" ] || return 0
+  perl -0pi -e 's/^(  offline: )true(\r?)$/${1}false$2/m; s/^(overlay:\r?\n  enabled: )true/${1}false/m' "$SETTINGS"
+}
+
+# In offline mode Ubisoft Connect starts the game with "-offline". The game takes its first argument
+# that does not start with "/" as the path of its data file ("Cannot open bigfile -offline"), so these
+# names point at the real data files.
+offline_links() {
+  [ -e "$GAME/-offline" ] || ln -s BigFiles/TINTIN.bf "$GAME/-offline"
+  [ -e "$GAME/-offline.PC.wav.bf" ] || ln -s BigFiles/TINTIN.PC.wav.bf "$GAME/-offline.PC.wav.bf"
+  [ -e "$GAME/-offline.\$hd\$.bik.bf" ] || ln -s 'BigFiles/TINTIN.$hd$.bik.bf' "$GAME/-offline.\$hd\$.bik.bf"
+}
+
+upc_pid() { pgrep -f 'upc\.exe' | head -1; }
+
+# Under Rosetta one of Ubisoft Connect's Chromium processes often dies in the first seconds, and
+# Ubisoft Connect then restarts itself. A game launched before that loses its connection and quits.
+# So wait until the same Ubisoft Connect process has been up for 25 seconds (at most 3 minutes).
+wait_until_settled() {
+  local pid last since=$SECONDS
+  while [ $((SECONDS - since)) -lt 180 ]; do
+    pid=$(upc_pid)
+    if [ -z "$pid" ] || [ "$pid" != "$last" ]; then last=$pid; stable=$SECONDS; fi
+    [ -n "$pid" ] && [ $((SECONDS - stable)) -ge 25 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+launch_game() {
+  local tries=0 started pid
+  while [ $tries -lt 3 ]; do
+    tries=$((tries + 1))
+    wait_until_settled || return 1
+    pid=$(upc_pid)
+    # Fits the picture to the screen (no 16:9 letterbox, Vert+ field of view); waits for the game
+    # processes, ends 2 minutes after the last one. A second copy exits at once.
+    [ -f "$ASPECTFIX" ] && wine "$ASPECTFIX" &
+    wine UbisoftConnect.exe "uplay://launch/33/0" &
+    started=$SECONDS
+    # Wait for the game (Ubisoft's patch check, a first-start dialog). Give up on this try if
+    # Ubisoft Connect restarted meanwhile or 2 minutes passed.
+    until pgrep -qf 'Ubisoft/Tintin/TINTIN\.exe'; do
+      sleep 2
+      [ $((SECONDS - started)) -lt 120 ] || continue 2
+      [ "$(upc_pid)" = "$pid" ] || pgrep -qf 'UbisoftGameLauncher' || continue 2
+    done
+    started=$SECONDS
+    while pgrep -qf 'Ubisoft/Tintin/TINTIN\.exe'; do sleep 2; done
+    # A game that ended within 40 seconds was most likely cut off by a Ubisoft Connect restart.
+    [ $((SECONDS - started)) -ge 40 ] && return 0
+    echo "game ended after $((SECONDS - started)) s, starting it again"
+  done
+}
+
+{
+  echo "=== $(date) ==="
+  local_user_dirs
+  set_resolution
+  set_settings
+  offline_links
+  if option_held; then
+    cd "$GAME" && wine Launcher.exe
+  else
+    cd "$UPC" || exit 1
+    wine UbisoftConnect.exe &
+    launch_game
+  fi
+  sleep 20            # let Ubisoft Connect finish syncing cloud saves
+  wineserver -k       # then close Ubisoft Connect and everything else Wine started
+} >>"$LOG" 2>&1

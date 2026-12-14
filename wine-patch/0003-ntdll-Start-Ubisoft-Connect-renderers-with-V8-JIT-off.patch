@@ -1,0 +1,90 @@
+Subject: [PATCH] ntdll: Start Ubisoft Connect's Chromium renderers with V8's JIT off.
+
+Under Rosetta 2 the 32-bit CEF renderers of Ubisoft Connect (UplayWebCore.exe --type=renderer) either
+spin at full load while Rosetta keeps retranslating V8's freshly written code, or die when Rosetta
+aborts with "assertion failed [lr_abi_info.kind == AbiKind::TranslatedCode]: expected ARM LR to be in
+translated code (ThreadContextRegisterState.cpp:311 guest_gpr_state_from_host_state)". Wine turns that
+SIGABRT into EXCEPTION_WINE_ASSERTION, Ubisoft Connect logs "CEF render process crashed ... 0x80000101"
+and restarts itself, which also ends a game it just launched.
+
+Ubisoft Connect does not pass its own command line on to CEF, so append --js-flags=--jitless to the
+command line of these renderers when the parent creates them. WINE_CEF_JITLESS=0 turns this off.
+This is a local workaround in the spirit of Proton's command-line hacks, not meant for upstream.
+
+Modified by HashCat03, December 2026. Licensed under the LGPL 2.1 or later, like the Wine files it changes.
+---
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 78de98f..8a58a6a 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2196,6 +2196,48 @@ static BOOL is_console_handle( HANDLE handle )
+     return sync_ioctl( handle, IOCTL_CONDRV_GET_MODE, NULL, 0, &mode, sizeof(mode) ) == STATUS_SUCCESS;
+ }
+ 
++/* Chromium renderers of Ubisoft Connect (UplayWebCore.exe, 32-bit CEF) under Rosetta 2: V8's JIT
++ * keeps writing new code, and Rosetta either spins retranslating it or aborts the process
++ * ("expected ARM LR to be in translated code", seen as exit code 0x80000101), after which Ubisoft
++ * Connect restarts itself. Start those renderers with V8's JIT off. WINE_CEF_JITLESS=0 disables this. */
++static const char cef_jitless_switch[] = " --js-flags=--jitless";
++
++static BOOL ascii_nocase_equal( const WCHAR *str, const char *ascii, size_t len )
++{
++    size_t i;
++    for (i = 0; i < len; i++)
++    {
++        WCHAR c = str[i], a = (unsigned char)ascii[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
++        if (c != a) return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL contains_ascii( const WCHAR *str, size_t len, const char *ascii )
++{
++    size_t i, n = strlen( ascii );
++    for (i = 0; i + n <= len; i++) if (ascii_nocase_equal( str + i, ascii, n )) return TRUE;
++    return FALSE;
++}
++
++static size_t cef_jitless_len( const RTL_USER_PROCESS_PARAMETERS *params, const UNICODE_STRING *nt_image )
++{
++    static const char exe[] = "\\UplayWebCore.exe";
++    const WCHAR *image = get_params_string( params, nt_image );
++    const WCHAR *cmdline = get_params_string( params, &params->CommandLine );
++    size_t image_len = nt_image->Length / sizeof(WCHAR), cmdline_len = params->CommandLine.Length / sizeof(WCHAR);
++    const char *env = getenv( "WINE_CEF_JITLESS" );
++
++    if (env && env[0] == '0') return 0;
++    if (!image || image_len < strlen( exe ) || !cmdline) return 0;
++    if (!ascii_nocase_equal( image + image_len - strlen( exe ), exe, strlen( exe ) )) return 0;
++    if (!contains_ascii( cmdline, cmdline_len, "--type=renderer" )) return 0;
++    if (contains_ascii( cmdline, cmdline_len, "--js-flags" )) return 0;
++    return strlen( cef_jitless_switch );
++}
++
+ /***********************************************************************
+  *           create_startup_info
+  */
+@@ -2206,8 +2248,10 @@ void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
+     struct startup_info_data *info;
+     DWORD size;
+     void *ptr;
++    size_t i, jitless = cef_jitless_len( params, nt_image );
+ 
+-    size = sizeof(*info);
++    if (jitless) TRACE( "adding %s to %s\n", cef_jitless_switch, debugstr_us( nt_image ) );
++    size = sizeof(*info) + jitless * sizeof(WCHAR);
+     size += params->CurrentDirectory.DosPath.Length;
+     size += params->DllPath.Length;
+     size += nt_image->Length;
+@@ -2251,6 +2295,9 @@ void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
+     info->curdir_len = append_string( &ptr, params, &params->CurrentDirectory.DosPath );
+     info->dllpath_len = append_string( &ptr, params, &params->DllPath );
+     info->cmdline_len = append_string( &ptr, params, &params->CommandLine );
++    for (i = 0; i < jitless; i++) ((WCHAR *)ptr)[i] = (unsigned char)cef_jitless_switch[i];
++    ptr = (WCHAR *)ptr + jitless;
++    info->cmdline_len += jitless * sizeof(WCHAR);
+     info->title_len = append_string( &ptr, params, &params->WindowTitle );
+     info->desktop_len = append_string( &ptr, params, &params->Desktop );
+     info->shellinfo_len = append_string( &ptr, params, &params->ShellInfo );

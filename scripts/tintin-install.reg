@@ -1,0 +1,17 @@
+REGEDIT4
+
+; What the retail Inno Setup would have written. Import with the 32-bit regedit (syswow64).
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Uninstall\{3CC49D98-2914-4444-88F1-6739EBBD140E}_is1]
+"Inno Setup: Setup Version"="5.4.2 (u)"
+"Inno Setup: App Path"="C:\\Program Files (x86)\\Ubisoft\\Tintin"
+"InstallLocation"="C:\\Program Files (x86)\\Ubisoft\\Tintin\\"
+"Inno Setup: Icon Group"="Ubisoft\\The Adventures of Tintin"
+"Inno Setup: Language"="English"
+"DisplayName"="The Adventures of Tintin: The Game"
+"DisplayIcon"="C:\\Program Files (x86)\\Ubisoft\\Tintin\\TINTIN.exe"
+"DisplayVersion"="1.0"
+"Publisher"="Ubisoft"
+
+; Where Ubisoft Connect looks for the installed game (its id 33); 32-bit view, so WOW6432Node.
+[HKEY_LOCAL_MACHINE\Software\Ubisoft\Launcher\Installs\33]
+"InstallDir"="C:/Program Files (x86)/Ubisoft/Tintin/"

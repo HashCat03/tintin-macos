@@ -1,0 +1,135 @@
+Subject: [PATCH] winemac.drv: Add an IgnoreMouse option and don't warp the cursor while inactive.
+
+Some games re-center the cursor with SetCursorPos every frame (mouse look). On macOS this drags the
+pointer back to the middle of the game window all the time: the user can't reach the Dock, menu bar
+or another app's window, and a click meant for another app lands on the game and brings it back.
+
+* Never warp the cursor while the Wine application is not active.
+* New Mac Driver option IgnoreMouse (e.g. HKCU\Software\Wine\AppDefaults\GAME.exe\Mac Driver):
+  the application cannot move or confine the Mac cursor, GetCursorPos reports the position it set,
+  and it receives no mouse input from the Mac. For keyboard/controller games that only use the
+  mouse for mouse look. The cursor stays hidden over the game's windows if the game hides it.
+
+Modified by HashCat03, December 2026. Licensed under the LGPL 2.1 or later, like the Wine files it changes.
+---
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index ed2af10..60d338b 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1125,6 +1125,13 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+ 
+         if ([windowsBeingDragged count])
+             ret = FALSE;
++        else if (![NSApp isActive])
++        {
++            /* Leave the cursor alone while another app is active. Games that re-center the cursor
++               every frame would otherwise drag it back from that app, and the next click would land
++               on the game's window and bring it back to the front. */
++            ret = FALSE;
++        }
+         else if (self.clippingCursor && [clipCursorHandler respondsToSelector:@selector(setCursorPosition:)])
+             ret = [clipCursorHandler setCursorPosition:pos];
+         else
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 221b5fb..6792474 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -113,6 +113,7 @@
+ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
+ extern bool use_precise_scrolling;
++extern bool ignore_mouse;
+ extern int gl_surface_mode;
+ extern CFDictionaryRef localized_strings;
+ extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 13cf226..ba947cc 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -50,6 +50,7 @@ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
++bool ignore_mouse = false;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
+@@ -347,6 +348,9 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
+         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "IgnoreMouse", buffer, sizeof(buffer)))
++        ignore_mouse = IS_OPTION_TRUE(buffer[0]);
++
+     if (!get_config_key(hkey, appkey, "OpenGLSurfaceMode", buffer, sizeof(buffer)))
+     {
+         static const WCHAR transparentW[] = {'t','r','a','n','s','p','a','r','e','n','t',0};
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index 5963edc..1a93354 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -643,6 +643,9 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+ 
+     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
+ 
++    /* IgnoreMouse: the application never confines the Mac cursor. */
++    if (ignore_mouse) return TRUE;
++
+     if (!reset && clip)
+     {
+         rect = CGRectMake(clip->left, clip->top, max(1, clip->right - clip->left),
+@@ -666,6 +669,9 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
+     CGPoint pt;
+     BOOL ret;
+ 
++    /* IgnoreMouse: report the position the application last set, not the Mac pointer. */
++    if (ignore_mouse) return TRUE;
++
+     ret = macdrv_get_cursor_position(&pt);
+     if (ret)
+     {
+@@ -814,7 +820,16 @@ done:
+  */
+ BOOL macdrv_SetCursorPos(INT x, INT y)
+ {
+-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
++    BOOL ret;
++
++    /* IgnoreMouse: the application cannot move the Mac cursor. */
++    if (ignore_mouse)
++    {
++        TRACE("ignored warp to %d,%d\n", x, y);
++        return TRUE;
++    }
++
++    ret = macdrv_set_cursor_position(CGPointMake(x, y));
+     if (ret)
+         TRACE("warped to %d,%d\n", x, y);
+     else
+@@ -838,6 +853,8 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
+           event->mouse_button.x, event->mouse_button.y,
+           event->mouse_button.time_ms, (NtGetTickCount() - event->mouse_button.time_ms));
+ 
++    if (ignore_mouse) return;
++
+     if (event->mouse_button.pressed)
+     {
+         switch (event->mouse_button.button)
+@@ -885,6 +902,8 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
+           event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
+           event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
+ 
++    if (ignore_mouse) return;
++
+     if (event->type == MOUSE_MOVED_ABSOLUTE)
+         flags |= MOUSEEVENTF_ABSOLUTE;
+ 
+@@ -905,6 +924,8 @@ void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
+           event->mouse_scroll.x, event->mouse_scroll.y,
+           event->mouse_scroll.time_ms, (NtGetTickCount() - event->mouse_scroll.time_ms));
+ 
++    if (ignore_mouse) return;
++
+     if (event->mouse_scroll.y_scroll)
+         send_mouse_input(hwnd, event->window, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                          event->mouse_scroll.x, event->mouse_scroll.y,

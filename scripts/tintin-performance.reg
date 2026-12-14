@@ -1,0 +1,51 @@
+REGEDIT4
+
+; Direct3D 9 -> OpenGL -> Metal (wined3d). Needs the wow64cpu fix (wine-patch/) for 32-bit code under Rosetta.
+; The Vulkan renderer (the usual WineHQ 60494 workaround) fails on MoltenVK: VK_ERROR_FEATURE_NOT_PRESENT,
+; then a crash in vkCreateBufferView.
+; Threaded command stream on, sane VRAM value for a 32-bit game (more than 2 GB overflows 2011-era engines).
+[HKEY_CURRENT_USER\Software\Wine\Direct3D]
+"csmt"=dword:00000001
+"VideoMemorySize"="2048"
+"renderer"="gl"
+
+; Retina mode for all of Wine: the game sees the display's real pixels (3024x1964 built-in, 3840x2160
+; on a 4K display). Tintin.app writes that size into the game's Tintin.config at every start, so pixels
+; map 1:1 and the game never changes the display mode. A mode change makes Wine capture the display,
+; which blocks Cmd-Tab and traps the mouse. Retina for the game alone does not work: the window then
+; comes out twice the screen size. 192 dpi keeps Ubisoft Connect at its normal size, drawn sharp.
+[HKEY_CURRENT_USER\Software\Wine\Mac Driver]
+"RetinaMode"="y"
+"AllowVerticalSync"="y"
+
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"LogPixels"=dword:000000c0
+
+; The game re-centers the cursor every frame (mouse look), which held the Mac pointer in the middle
+; of the screen. IgnoreMouse (patch 0004): it can't move the Mac cursor and gets no mouse input;
+; it is played with keyboard or controller anyway.
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\TINTIN.exe\Mac Driver]
+"IgnoreMouse"="y"
+
+; The game is DPI-unaware: at 192 dpi Wine would scale it up 2x a second time (only a quarter of the
+; picture visible). Mark it system DPI-aware (Image File Execution Options, read by Wine's user32).
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\TINTIN.exe]
+"dpiAwareness"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\Software\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\TINTIN.exe]
+"dpiAwareness"=dword:00000001
+
+; The game was built for XP/Vista/7; Ubisoft Connect needs the prefix default (Windows 10).
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\TINTIN.exe]
+"Version"="win7"
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\Launcher.exe]
+"Version"="win7"
+
+; Ubisoft Connect's Chromium (CEF): no Direct3D/Vulkan in its GPU process, so it presents with GDI
+; through the shared window surfaces of wine-patch/0002 (otherwise the launcher window stays black).
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\UplayWebCore.exe\DllOverrides]
+"d3d9"=""
+"d3d11"=""
+"d3d12"=""
+"vulkan-1"=""

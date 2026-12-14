@@ -1,0 +1,115 @@
+Subject: [PATCH] wow64cpu: Recover when Rosetta drops the mode switch between 32 and 64-bit code.
+
+Under Rosetta 2 (Apple Silicon), a far jump between the 32-bit and the 64-bit code selector occasionally
+completes without switching the CPU mode. Wine's WoW64 thunks hit this in both directions:
+
+ * 32 -> 64: syscall_32to64 / unix_call_32to64 execute as 32-bit code; their first six instructions
+   decode harmlessly and the RIP-relative load of cs32_sel faults:
+     Unhandled exception: page fault on read access to 0x00002ec5 in wow64 32-bit code
+ * 64 -> 32: the fast return (ljmp *(%r14)) stays in 64-bit mode; the 32-bit caller's "ret" pops
+   8 bytes and jumps to two glued stack words:
+     err:seh:NtRaiseException Exception frame is not in stack limits => unable to dispatch exception.
+
+This breaks Inno Setup installers, Chromium/CEF processes (Ubisoft Connect) and other 32-bit programs.
+
+Make the entry of both thunks valid in both modes: in 64-bit mode a dead movabs into the volatile %r9
+plus a short jump; in 32-bit mode it reloads the far pointer from the thunk (TEB32->WOW32Reserved) and
+retries the switch with lret, clobbering only %ecx. Return to 32-bit code through a trampoline that is
+"ret" in 32-bit mode and retries the far jump in 64-bit mode.
+
+Wine-Bug: https://bugs.winehq.org/show_bug.cgi?id=60494
+
+Modified by HashCat03, December 2026. Licensed under the LGPL 2.1 or later, like the Wine files it changes.
+---
+--- a/dlls/wow64cpu/cpu.c
++++ b/dlls/wow64cpu/cpu.c
+@@ -162,7 +162,45 @@
+     }
+     /* FIXME: xstate */
+ }
++
++
++/* Rosetta 2 sometimes completes the far jump from 32-bit code into the thunks below without
++ * switching to 64-bit mode (WineHQ bug 60494; seen right after an iretq return to 32-bit code).
++ * The thunk then runs as 32-bit code and faults on its first RIP-relative access (read of 0x2ec5).
++ * The entry sequence is therefore valid in both modes: in 64-bit mode it is a dead movabs into the
++ * volatile %r9 followed by a short jump; in 32-bit mode it reloads the far pointer from the thunk
++ * (TEB32->WOW32Reserved points to the syscall thunk, the unix thunk follows it) and retries the
++ * mode switch with lret. Only the volatile %ecx is clobbered on that path. */
++#define WOW64_ENTRY_32TO64(thunk_offset) \
++    ".byte 0x49,0xb9,0,0,0,0,0xeb,0x04,0x90,0x90\n\t" /* movabs $..,%r9 | dec %ecx; mov $0,%ecx; jmp 1f */ \
++    ".byte 0xeb,0x0e\n\t"                         /* 64-bit: jmp 2f */ \
++    ".byte 0x64,0x8b,0x0d,0xc0,0,0,0\n\t"         /* 1: movl %fs:0xc0,%ecx */ \
++    ".byte 0xff,0x71," #thunk_offset "+10\n\t"    /* pushl cs (thunk+10) */ \
++    ".byte 0xff,0x71," #thunk_offset "+6\n\t"     /* pushl addr (thunk+6) */ \
++    ".byte 0xcb\n\t"                              /* lret */ \
++                                                  /* 2: */
++
++/* The far jump back to 32-bit code can stay in 64-bit mode as well; the 32-bit caller's "ret" then
++ * pops 8 bytes and jumps to two glued stack words. So the fast return goes through wow64_return_32
++ * with the return address pushed on the 32-bit stack: in 32-bit mode the trampoline pops it, in
++ * 64-bit mode it retries the far jump, %r14 still pointing to the far pointer. */
++#define WOW64_RETURN_32TO64 \
++    "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */ \
++    "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */ \
++    "movl %edx,-4(%r14)\n\t" \
++    "subl $4,%r14d\n\t" \
++    "leaq wow64_return_32(%rip),%rdx\n\t" \
++    "movl %edx,(%rsp)\n\t" \
++    "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */ \
++    "movl %edx,4(%rsp)\n\t" \
++    "xchgq %r14,%rsp\n\t"
+ 
++extern void WINAPI wow64_return_32(void);
++__ASM_GLOBAL_FUNC( wow64_return_32,
++                   ".seh_endprologue\n\t"
++                   ".byte 0x49,0xb9,0,0,0,0,0xeb,0x05,0x90,0x90\n\t" /* movabs $..,%r9 | dec %ecx; mov $0,%ecx; jmp 1f */
++                   ".byte 0x41,0xff,0x2e\n\t"                       /* 64-bit: ljmp *(%r14) */
++                   ".byte 0xc3" )                                   /* 1: 32-bit: ret */
+ 
+ /**********************************************************************
+  *           syscall_32to64
+@@ -178,6 +216,7 @@
+                    ".seh_pushreg %rdi\n\t"
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
++                   WOW64_ENTRY_32TO64(0)
+                    "xchgq %r14,%rsp\n\t"
+                    "movl %edi,0x9c(%r13)\n\t"   /* context->Edi */
+                    "movl %esi,0xa0(%r13)\n\t"   /* context->Esi */
+@@ -204,12 +243,7 @@
+                    "movl 0xb4(%r13),%ebp\n\t"   /* context->Ebp */
+                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
+                    "jc .Lsyscall_32to64_return\n\t"
+-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
+-                   "movl %edx,(%rsp)\n\t"
+-                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
+-                   "movl %edx,4(%rsp)\n\t"
+-                   "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
+-                   "xchgq %r14,%rsp\n\t"
++                   WOW64_RETURN_32TO64
+                    "ljmp *(%r14)\n"
+                    ".Lsyscall_32to64_return:\n\t"
+                    "movq %rsp,%r14\n\t"
+@@ -246,6 +280,7 @@
+                    ".seh_pushreg %rdi\n\t"
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
++                   WOW64_ENTRY_32TO64(12)
+                    "xchgq %r14,%rsp\n\t"
+                    "movl %edi,0x9c(%r13)\n\t"   /* context->Edi */
+                    "movl %esi,0xa0(%r13)\n\t"   /* context->Esi */
+@@ -264,12 +299,7 @@
+                    "movl %eax,0xb0(%r13)\n\t"   /* context->Eax */
+                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
+                    "jc .Lsyscall_32to64_return\n\t"
+-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
+-                   "movl %edx,(%rsp)\n\t"
+-                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
+-                   "movl %edx,4(%rsp)\n\t"
+-                   "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
+-                   "xchgq %r14,%rsp\n\t"
++                   WOW64_RETURN_32TO64
+                    "ljmp *(%r14)" )
+ 
+ 

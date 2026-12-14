@@ -1,0 +1,14 @@
+# Game data and anything derived from it never goes into the repository
+*.iso
+*.cdr
+*.bin
+*.bf
+# Build output and downloads
+dist/
+*.exe
+*.dll
+# Bring your own app icon
+app/Tintin.icns
+app/*.png
+.DS_Store
+__pycache__/
